@@ -1,0 +1,293 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>双舵轮小数速度接入指南</title>
+<style>body{margin:0;color:#182f46;font:16px/1.75 system-ui;background:#f1f5f8}main{margin:24px auto;max-width:960px;background:white;padding:4%}h1{font-size:2em;line-height:1.3;margin-top:0}h2{border-top:2px solid #168475;padding-top:16px;color:#065b54;margin-top:2em}strong,h3{color:#075e62}pre{background:#132c43;color:#f0f6ff;padding:18px;overflow:auto;border-radius:6px}code{font:14px/1.65 ui-monospace,monospace}p code,li code{color:#08586a;background:#edf7f7;padding:2px 4px}table{display:block;overflow:auto;border-collapse:collapse;font-size:15px}th{color:white;background:#193953;text-align:left}td,th{padding:7px 12px;border-bottom:1px solid #d4e1ea}td:first-child{min-width:100px}tr:nth-child(even){background:#f2f7f9}li{margin:10px 0}a{color:#08655f}@media print{body{background:white;font-size:10pt}main{padding:0;margin:0}h2,h3{break-after:avoid}tr,pre{break-inside:avoid}pre{white-space:pre-wrap;color:black;border:1px solid silver}code,table{font-size:9pt}th{color:black}}</style><main><div style="font-weight:700;color:#08746b;letter-spacing:.14em">ETHCTL　/　C++17　　F407　·　H750</div><h1>双舵轮小数速度接入指南</h1>
+<p><strong>给 C++ 上位机开发同学 · ETHCTL v0.4.10 · UDP v2 · 2026-12-16</strong></p>
+<p>本次只替换轮速指令编码与反馈读取。保留现有轨迹规划、转向零位和软限位、急停、行程同步、编码器里程计与视觉台记录。先在本机复现，再接台架。</p>
+<h2>01　先跑通离线示例</h2>
+<p>进入本文件所在的 examples/m0601_q5 目录。需要 C++17 和 CMake 3.16+，无需第三方 C++ 库。</p>
+<pre><code class="language-sh">cmake -S . -B out
+cmake --build out --config Release
+cd out
+ctest -C Release -V
+</code></pre>
+<ul>
+<li><strong>q5.hpp</strong> 可单独复制进现有驱动。提供动作槽、完整命令、CRC、反馈解析、编码器跨零差值。所有速度接口使用带符号 rpm。</li>
+<li><strong>demo.cpp</strong> 在内存中比对 Python 参考帧，覆盖全部 10,241 个速度编码、负值、停车、错误帧、掉线和过期。Windows、Linux、macOS 可用。Windows 尚未实编。</li>
+<li><strong>udp_example.cpp</strong> 在 Linux / macOS 上通过 127.0.0.1 发送并接收，模拟主板的收发端口不同。没有连接实车的开关。示例中的 32768 和增益只是测试字节，不代表车上零位或调参结果。</li>
+<li><strong>vectors/</strong> 为 Python 编解码器生成的十六进制测试数据，非实车抓包。测试通过时看到 ID3 目标 +0.25、实测 +0.21875，ID2 目标 −0.5、实测 −0.46875。完整工程中可用 python3 make_vectors.py 重建。</li>
+</ul>
+<h2>02　已有 C++ 项目改哪几处</h2>
+<table>
+<thead>
+<tr>
+<th>位置</th>
+<th>改动</th>
+<th>检查点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>运动学输出</td>
+<td>轮速保留 double 到最后一层，分轮使用带载周长</td>
+<td>去掉提前整转取整、整数抖动和历史 +0.36 / +0.50 rpm 补偿</td>
+</tr>
+<tr>
+<td>动作槽打包</td>
+<td>用 q5::speed(id, rpm) 替换 CMD 51 原有 p1 赋值</td>
+<td>p1 必须为 0。非零速度写入 p2，p3 写 0x5135</td>
+</tr>
+<tr>
+<td>活动与停车判断</td>
+<td>用量化后的 q 是否为零判断驱动请求</td>
+<td>检查所有仅按 p1 判断停车的代码，包括队列清理、保活和租约</td>
+</tr>
+<tr>
+<td>反馈接收</td>
+<td>缓冲区建议 2048 字节，按 TLV 查找 0x101A</td>
+<td>用有效位、在线位、故障、反馈年龄共同判断，丢失时拒绝驱动</td>
+</tr>
+<tr>
+<td>里程与日志</td>
+<td>继续用 0x1018 的编码器行程，保留实际采样时刻</td>
+<td>记录目标、反馈、位置、年龄、方向和时钟锁定状态</td>
+</tr>
+</tbody>
+</table>
+<p><strong>版本匹配</strong>　两只电机均需 M0601C-111 V2 小数反馈固件。H750 选择文件名含 Q5_M0601_UPLOAD 的版本；F407 的 Q5_UPLOAD_LOCKED 是保留 RevH8 未标定锁止的台架版，不保证可行车。两板的 ID 2/3 使用同一协议，H750 没有移植 F407 专用硬件联锁。旧主板收到新槽可能只执行转向而轮子停住，新主板收到旧式非零 p1 会锁止急停。因此须先确认目标板型号和两轮有效 Q5 回包，再放行整车。不能只看 v0.4.10 版本号。</p>
+<h2>03　发送运动指令</h2>
+<p>沿用已有 UDP 控制线程和唯一的控制套接字。默认主板 192.168.101.188，主机 192.168.101.102，实际以现场配置为准。主机通常绑定 55151，向主板 <strong>55152</strong> 发送。主板通常从 <strong>55153</strong> 回到命令来源 IP 和端口。用 sendto / recvfrom，按来源 IP 和 55153 检查。只 connect 到 55152 的 UDP 套接字可能过滤掉反馈。配置端口 55154、IMU 端口 55155 不用于运动命令。</p>
+<h3>已有动作槽打包器</h3>
+<pre><code class="language-cpp">#include &quot;q5.hpp&quot;
+// rpm3 / rpm2 是已经过限速、加减速、方向与换向联锁的有符号转速。
+auto drive3 = q5::speed(3, rpm3);
+auto drive2 = q5::speed(2, rpm2);
+// 顺序为 3、2 两个转向槽，再放两个驱动槽。每个槽恰好 8 字节。
+std::copy(drive3.begin(), drive3.end(), servo_raw + 16);
+std::copy(drive2.begin(), drive2.end(), servo_raw + 24);
+</code></pre>
+<p>假定 servo_raw 是已清零的 80 字节数组，前 16 字节已写入现有两条转向命令。将 slot_count 设为 4，运动帧 flags 的 bit0 置 1。F407 RevH8 要求两个转向槽先于两轮非零驱动，禁止同一轴重复。保留已有的 CMD 14 或 CMD 19 舵角算法。CMD 19 的 p2 为原始速度值，RevH8 限制在 1857–2239。</p>
+<h3>直接生成完整数据报</h3>
+<pre><code class="language-cpp">// steer3、steer2 为已有转向模块生成的 q5::Slot。
+// seq 是同一控制源共享的 uint16_t，us 为单调时钟微秒低 32 位。
+auto packet = q5::pair(++seq, us, steer3, steer2, rpm3, rpm2);
+send_frame(fd, board_cmd_addr, packet);  // 见 udp_example.cpp
+
+// 普通停车分支，单独发送。只停两只驱动轮，不自动退出舵机。
+auto halt = q5::stop(++seq, us);
+// 故障分支可用 q5::emergency(++seq, us) 构造 CMD 60 全局急停。
+</code></pre>
+<p>三个分支分别调用 send_frame 发送所需帧，构造对象本身不会发包。以当前控制器 200 Hz 为例，正常每 5 ms 更新一次，实际周期须小于现场命令超时。不要开第二个进程争抢控制，也不要在未确认物理零位时自动解除急停。无效数值、越界和错误槽会抛出 std::invalid_argument，接入现有异常停车路径。不能因丢包继续无限重放最后一条非零命令。</p>
+<h3>CMD 51 二进制定义</h3>
+<p>槽内格式为 <strong>大端</strong> <code>&gt;BBhhh</code>。类型 51 十进制，线上为 0x33。ID 3 和 2 在网页默认映射为前右和后左，先核对实物。速度单位 1/32 rpm，允许 ±160 rpm，量化后范围 −5120 到 +5120。示例采用最接近值，半刻度取偶，与 Python round 一致。量化为零时 p1、p2、p3 全部清零。</p>
+<table>
+<thead>
+<tr>
+<th>含义</th>
+<th>类型 ID</th>
+<th>p1</th>
+<th>p2</th>
+<th>p3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ID3 +0.25 rpm</td>
+<td>33 03</td>
+<td>00 00</td>
+<td>00 08</td>
+<td>51 35</td>
+</tr>
+<tr>
+<td>ID3 −0.25 rpm</td>
+<td>33 03</td>
+<td>00 00</td>
+<td>FF F8</td>
+<td>51 35</td>
+</tr>
+<tr>
+<td>ID2 −0.50 rpm</td>
+<td>33 02</td>
+<td>00 00</td>
+<td>FF F0</td>
+<td>51 35</td>
+</tr>
+<tr>
+<td>ID2 +60 rpm</td>
+<td>33 02</td>
+<td>00 00</td>
+<td>07 80</td>
+<td>51 35</td>
+</tr>
+<tr>
+<td>ID3 停车</td>
+<td>33 03</td>
+<td>00 00</td>
+<td>00 00</td>
+<td>00 00</td>
+</tr>
+</tbody>
+</table>
+<h3>UDP 外层</h3>
+<p>外层多字节数均为<strong>小端</strong>。标准带动作帧共 114 字节。完整样例见 vectors/command.hex，seq=0x1234，ts_us=123456，CRC 尾字节为 8C 8F。</p>
+<table>
+<thead>
+<tr>
+<th>偏移</th>
+<th style="text-align:right">长度</th>
+<th>命令内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td style="text-align:right">4</td>
+<td>55 43 02 01，依次为魔数 0x4355、版本 2、类型 1</td>
+</tr>
+<tr>
+<td>4</td>
+<td style="text-align:right">4</td>
+<td>seq u16，payload_len u16=96，仅含两个 TLV</td>
+</tr>
+<tr>
+<td>8</td>
+<td style="text-align:right">4</td>
+<td>ts_us u32</td>
+</tr>
+<tr>
+<td>12</td>
+<td style="text-align:right">4</td>
+<td>flags u8、ctrl_mode u8=0、options u16=1</td>
+</tr>
+<tr>
+<td>16</td>
+<td style="text-align:right">10</td>
+<td>TLV 0x0001，长度 6，vx、vy、wz 三个 i16 均为 0，直接控制轮速时也必须带</td>
+</tr>
+<tr>
+<td>26</td>
+<td style="text-align:right">6</td>
+<td>TLV 0x0002，长度 82，action_id 取 seq 低字节，slot_count 为使用槽数</td>
+</tr>
+<tr>
+<td>32</td>
+<td style="text-align:right">80</td>
+<td>最多 10 个动作槽，未使用的所有字节填零</td>
+</tr>
+<tr>
+<td>112</td>
+<td style="text-align:right">2</td>
+<td>CRC16/MODBUS，对前 112 字节计算，初值 FFFF，反射多项式 A001，低字节先发</td>
+</tr>
+</tbody>
+</table>
+<h2>04　解析反馈</h2>
+<p>外层类型 0x81。先验包长与 CRC，再逐项解析小端 TLV 头 <code>u16 type, u16 length</code>。length 只计值区，不能按整帧固定偏移或假定 TLV 顺序。未知项按长度跳过。以下偏移只相对该 TLV 值区。</p>
+<table>
+<thead>
+<tr>
+<th>TLV</th>
+<th style="text-align:right">值区字节</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0x1005</td>
+<td style="text-align:right">4</td>
+<td>偏移 0 为系统状态，3 就绪、4 活动、5 故障、6 急停、7 升级</td>
+</tr>
+<tr>
+<td>0x1006</td>
+<td style="text-align:right">16</td>
+<td>偏移 12 的 u32 为主板 uptime_ms</td>
+</tr>
+<tr>
+<td>0x1011</td>
+<td style="text-align:right">66</td>
+<td>偏移 0 为在线掩码，bit 为 ID−1。偏移 50+ID−1 为故障字。旧速度字段仍为整数</td>
+</tr>
+<tr>
+<td>0x1014</td>
+<td style="text-align:right">106</td>
+<td>偏移 16+2×(ID−1) 的 u16 为驱动反馈年龄 ms，FFFF 表示无有效样本</td>
+</tr>
+<tr>
+<td>0x1018</td>
+<td style="text-align:right">16</td>
+<td>偏移 2×(ID−1) 的 u16 为轮位置，15 位，32768 计数每圈</td>
+</tr>
+<tr>
+<td>0x1019</td>
+<td style="text-align:right">16</td>
+<td>PTP 时间、偏差、同步年龄及锁定状态，保留原有对时处理</td>
+</tr>
+<tr>
+<td>0x101A</td>
+<td style="text-align:right">10</td>
+<td>双板共用，u16 有效掩码，随后四个 i16，依次为实测 2、实测 3、目标 2、目标 3</td>
+</tr>
+<tr>
+<td>0x101B</td>
+<td style="text-align:right">26</td>
+<td>H750 扩展，u16 掩码，然后 ID 1、4、5、6、7、8 的六个实测，再同序六个目标</td>
+</tr>
+</tbody>
+</table>
+<p><strong>注意两种掩码差一位。</strong> Q5 使用 <code>1u &lt;&lt; id</code>，ID2/3 同时有效为 0x000C。0x1011 在线位使用 <code>1u &lt;&lt; (id-1)</code>，相同两轮为 0x06。先按有符号小端还原 i16，再除以 32.0。0x1002 和 0x1011 的旧式整数值只用于兼容诊断，不能与 Q5 相加。</p>
+<pre><code class="language-text">1A 10 0A 00 | 0C 00 | F1 FF 07 00 | F0 FF 08 00
+类型与长度     有效位    实测 2、3      目标 2、3
+ID2   -15/32 = -0.46875 rpm      目标 -16/32 = -0.50
+ID3     7/32 = +0.21875 rpm      目标   8/32 = +0.25
+</code></pre>
+<pre><code class="language-cpp">auto fb = q5::parse(rx, received_bytes);
+if (!fb || !fb-&gt;pair_valid() || (fb-&gt;status!=3 &amp;&amp; fb-&gt;status!=4)) {
+    // 进入现有停车/急停路径，不得用 0 替代一条无效速度。
+    return;
+}
+const auto&amp; fr = fb-&gt;wheel[3];
+const auto&amp; bl = fb-&gt;wheel[2];
+// fr.measured / bl.measured 是实测，fr.target / bl.target 是主板目标。
+// 仍须核验主机收包年龄、时间顺序、舵轴状态、位置和控制权。
+</code></pre>
+<p>解析器要求本项目八个基本反馈项、0x1011、0x1014、0x101A。缺少 Q5 时返回空；掩码无效、故障、未在线或年龄超过 50 ms 时 valid() 为假。0x1018 可选，做里程前须检查 position.has_value()。主机上一次收到有效帧的时间也要单独检查，建议采用项目控制器的“板端年龄 + 主机缓存时间 ≤ 50 ms”。收到一包不代表两个轮子都有新样本。</p>
+<h2>05　停车、里程和台架验收</h2>
+<ol>
+<li><strong>区分收到、执行和停止。</strong> 反馈头的 seq、ts_us 回显主板最近接收的指令，不是电机执行确认。序号可能重复、跳变、回绕。对同一会话按 u16 模差判新旧。先确认零速命令已到板端、两轮目标都为零，然后等待各轮都出现零速命令之后的新样本。Q5 换向要检查两轮实测也归零，并结合位置稳定窗口。保留整车停机保护。</li>
+<li><strong>按轮去重。</strong> 用 <code>uint32_t(uptime_ms - age_ms)</code> 近似对应轮的板端采样时刻。相同毫秒不能证明有新样本，跨重启清空历史。用 q5::newer32 做模差比较。反馈时钟并非每轮独立硬件时间戳。采样间隔过长或可能超过半圈时，丢弃该段并重新建立基准。</li>
+<li><strong>累计位置。</strong> <code>q5::delta15(now, prev)</code> 返回原始编码器方向的最短差值。轮程增量 = 实测方向符号 × 差值 × π × 有效直径 / 32768。单轮试验正向指令对应原始计数下降，车上须逐轴核实，防止方向重复取反。旧 0x74 查询为低分辨率状态，不能作为高精度行程样本。</li>
+<li><strong>区分分辨率与准确度。</strong> 旧视觉台报告基于整数版。先保持原 R4 行程同步和估计器，仅切换 Q5 指令与反馈，比较同载荷同轨迹。前右 79.413 mm、后左 79.882 mm 和有效刻度 16676 来自旧报告，核准轮号、减速比和零位后才能套用，未设为默认值。</li>
+<li><strong>验收顺序。</strong> 本机测试 → 只读验证版本和反馈 → 架空双轮零速、正反低速及故障停车 → 带载 1.74 m、3 m、左右横移及双向八字。换电后先核验真实舵向。刷电机固件时必须物理隔离单轮，运动联调时才恢复双轮接线。模拟测试不代表实车精度。</li>
+</ol>
+<h2>06　主板与电机侧对照</h2>
+<p>上位机只发 ETHCTL UDP。下列内容供查串口记录，不能直接作为 UDP 载荷发给主板。M0601C V2 速度模式使用 115200 8N1，10 字节。命令字节 0 为 ID，1 为 0x64，2–3 清零，4–5 为大端有符号 Q5，6 为原加速参数，7 为零，8 为 D6，9 为前九字节 CRC8/MAXIM。回复字节 1 应为模式 2，4–5 为大端有符号 Q5，6–7 为带最高位标记的位置，8 为故障，9 为校验。只有 D6 请求对应的有效速度模式回复且位置最高位为 1 时才按 Q5 解码。旧 D5 和 0x74 不提供这种小数反馈。</p>
+<table>
+<thead>
+<tr>
+<th>完整工程路径</th>
+<th>对照内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>App/Inc/udp_control_protocol.h、App/Src/ethctl_runtime.c</td>
+<td>UDP 帧、端口、TLV 与反馈打包</td>
+</tr>
+<tr>
+<td>App/Src/motor_action_task.c</td>
+<td>CMD 51 归一化、队列及停车优先</td>
+</tr>
+<tr>
+<td>App/Src/motor_business.c、App/Src/m0601c.c</td>
+<td>双轮有效性、串口发送和小数回读</td>
+</tr>
+<tr>
+<td>udp_motor_web_test.py、swerve_host_controller.py</td>
+<td>参考编解码、200 Hz 控制、日志与换向判断</td>
+</tr>
+<tr>
+<td>tools/m0601/README.md、vision_review.md</td>
+<td>构建、升级和整数版视觉基线的对照计划</td>
+</tr>
+</tbody>
+</table>
+<p>交付内容为可独立集成的参考实现。未修改学生现有私有 C++ 工程。完整包中电机部分包含用户提供的原厂镜像和 Q5 扩展源码，原厂闭源控制核心没有 C 源码。</p>
+</main></html>

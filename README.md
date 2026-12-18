@@ -1,5 +1,7 @@
 # m0601 — a Rust library + CLI for the DFRobot M0601 hub motor
 
+[M0601C-111 Q5 小数转速扩展、构建与 C++ 示例](q5/README.md)
+
 [![CI](https://github.com/dougcalobrisi/m0601-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/dougcalobrisi/m0601-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/m0601.svg)](https://crates.io/crates/m0601)
 [![docs.rs](https://img.shields.io/docsrs/m0601)](https://docs.rs/m0601)
